@@ -168,7 +168,7 @@ def prepare_bert_input(args, tokens, visual, acoustic, tokenizer):# include the 
 
 def get_tokenizer(model):
     if model == "bert-base-uncased":
-        return BertTokenizer.from_pretrained('./BERT_en/')
+        return BertTokenizer.from_pretrained('../BERT_en/')
     
     else:
         raise ValueError(
@@ -207,7 +207,7 @@ def get_appropriate_dataset(data):
 
 
 def set_up_data_loader():
-    with open(f"./datasets/aligned_{args.dataset}.pkl", "rb") as handle:# 
+    with open(f"../datasets/aligned_{args.dataset}.pkl", "rb") as handle:# 
         data = pickle.load(handle)
         
     train_data = data["train"]
@@ -272,7 +272,7 @@ def set_random_seed(seed: int):
 def prep_for_training(num_train_optimization_steps: int):
     if args.model == "bert-base-uncased":
         model = HME.from_pretrained(
-            './BERT_en/', num_labels=1, args = args,
+            '../BERT_en/', num_labels=1, args = args,
         )
 
     total_para = 0
