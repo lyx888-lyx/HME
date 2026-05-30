@@ -1,0 +1,32 @@
+# datasets
+data/
+*.pkl
+*.h5
+*.hdf5
+*.csv
+
+# model weights
+*.pt
+*.pth
+*.ckpt
+pretrained/
+checkpoints/
+experiments/**/checkpoints/
+
+# logs and experiment outputs
+experiments/**/logs/
+experiments/**/results/
+experiments/**/env/
+*.log
+
+# python cache
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# system
+.DS_Store
+Thumbs.db
+
+/BERT_en
+/datasets
