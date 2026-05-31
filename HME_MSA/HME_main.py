@@ -6,6 +6,7 @@ import random
 import pickle
 import os
 import argparse
+import hashlib
 import numpy as np
 from typing import *
 from utils import *
@@ -368,6 +369,8 @@ parser.add_argument('--clip', type=float, default=0.8,
 parser.add_argument('--lr_decrease', type=str, default='cos', help='the methods of learning rate decay')
 parser.add_argument('--lr_warmup', type=int, default=1)
 parser.add_argument('--weight_decay', type=float, default=5e-4)
+parser.add_argument('--diagnostic_repeat_eval_times', type=int, default=0,
+                    help='diagnostic only: repeat test evaluation after each epoch')
 
 
 args = parser.parse_args()
@@ -431,7 +434,7 @@ def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
         batch_size = visual.shape[0]
      
         batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-        batch_ps = torch.from_numpy(batch_ps).to(DEVICE)
+        batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
         
         outputs = model(
             input_ids,
@@ -484,7 +487,7 @@ def eval_epoch(model: nn.Module, dev_dataloader: DataLoader):
             batch_size = visual.shape[0]
             # ps = generate_missing_matrix(nums, 3, missing_rate=args.missing_rate)
             batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-            batch_ps = torch.from_numpy(batch_ps).to(DEVICE)
+            batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
     
             visual = torch.squeeze(visual, 1)
             acoustic = torch.squeeze(acoustic, 1)
@@ -515,12 +518,22 @@ def eval_epoch(model: nn.Module, dev_dataloader: DataLoader):
     return dev_loss / nb_dev_steps
 
 
-def test_epoch(model: nn.Module, test_dataloader: DataLoader):
+def mask_diagnostic_info(mask):
+    available = np.sum(mask, axis=1)
+    return {
+        "actual_missing_rate": float(1.0 - np.sum(mask) / (mask.shape[0] * mask.shape[1])),
+        "average_available_modalities": float(np.mean(available)),
+        "mask_hash": hashlib.sha256(mask.astype(np.int8).tobytes()).hexdigest()[:16],
+    }
+
+
+def test_epoch(model: nn.Module, test_dataloader: DataLoader, nums=None, return_mask_info=False):
     model.eval()
     preds = []
     labels = []
-    nums = args.test_nums
+    nums = args.test_nums if nums is None else nums
     ps = generate_missing_matrix(nums, 3, missing_rate=args.missing_rate)
+    diag_info = mask_diagnostic_info(ps)
     
     with torch.no_grad():
         for batch_idx, batch in enumerate(tqdm(test_dataloader, desc="Iteration")):
@@ -532,7 +545,7 @@ def test_epoch(model: nn.Module, test_dataloader: DataLoader):
             batch_size = visual.shape[0]
             
             batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-            batch_ps = torch.from_numpy(batch_ps).to(DEVICE)
+            batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
             
             outputs = model.test(
                 input_ids,
@@ -556,6 +569,8 @@ def test_epoch(model: nn.Module, test_dataloader: DataLoader):
     preds = np.array(preds)
     labels = np.array(labels)
 
+    if return_mask_info:
+        return preds, labels, diag_info
     return preds, labels
 
 
@@ -569,9 +584,13 @@ def multiclass_acc(preds, truths):
     """
     return np.sum(np.round(preds) == np.round(truths)) / float(len(truths))
 
-def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=False):
+def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=False, nums=None, return_mask_info=False):
 
-    test_preds, test_truth = test_epoch(model, test_dataloader)
+    if return_mask_info:
+        test_preds, test_truth, mask_info = test_epoch(model, test_dataloader, nums=nums, return_mask_info=True)
+    else:
+        test_preds, test_truth = test_epoch(model, test_dataloader, nums=nums)
+        mask_info = None
     mae = np.mean(np.absolute(test_preds - test_truth))   # Average L1 distance between preds and truths
     corr = np.corrcoef(test_preds, test_truth)[0][1]
     
@@ -597,7 +616,25 @@ def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=Fal
     f_score = f1_score(binary_truth, binary_preds, average='weighted')
     f_score_bias = f1_score((test_preds > 0), (test_truth >= 0), average='weighted')
 
-    return mae, corr, mult_a7, mult_a5, acc2_non_zero, f_score_non_zero, acc2, f_score#, embedds, mm_labels
+    metrics = (mae, corr, mult_a7, mult_a5, acc2_non_zero, f_score_non_zero, acc2, f_score)
+    if return_mask_info:
+        return metrics + (mask_info,)
+    return metrics#, embedds, mm_labels
+
+
+def test_score_model_preserve_rng(model: nn.Module, dataloader: DataLoader, use_zero=False, nums=None):
+    np_state = np.random.get_state()
+    random_state = random.getstate()
+    torch_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        return test_score_model(model, dataloader, use_zero=use_zero, nums=nums)
+    finally:
+        np.random.set_state(np_state)
+        random.setstate(random_state)
+        torch.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 def train(
@@ -620,8 +657,11 @@ def train(
     for epoch_i in range(int(args.n_epochs)):
         train_loss = train_epoch(model, train_dataloader, epoch_i)
         valid_loss = eval_epoch(model, validation_dataloader)
+        valid_mae, valid_corr, valid_acc7, valid_acc5, valid_acc2_non_zero, valid_f_score_non_zero, valid_acc2, valid_f_score = test_score_model_preserve_rng(
+            model, validation_dataloader, nums=args.dev_nums
+        )
         test_mae, test_corr, test_acc7, test_acc5, test_acc2_non_zero, test_f_score_non_zero, test_acc2, test_f_score= test_score_model(
-            model, test_data_loader
+            model, test_data_loader, nums=args.test_nums
         )
 
         print(
@@ -636,6 +676,23 @@ def train(
                 test_mae, test_corr, test_acc7, test_acc5, test_acc2_non_zero, test_f_score_non_zero, test_acc2, test_f_score
             )
         )
+
+        print(
+            "CKPT_METRICS epoch:{}, train_loss:{:.4f}, valid_loss:{:.4f}, valid_mae:{:.4f}, valid_corr:{:.4f}, valid_acc7:{:.4f}, valid_acc5:{:.4f}, valid_acc2_non_zero:{:.4f}, valid_f_score_non_zero:{:.4f}, valid_acc2:{:.4f}, valid_f_score:{:.4f}, test_mae:{:.4f}, test_corr:{:.4f}, test_acc7:{:.4f}, test_acc5:{:.4f}, test_acc2_non_zero:{:.4f}, test_f_score_non_zero:{:.4f}, test_acc2:{:.4f}, test_f_score:{:.4f}".format(
+                epoch_i, train_loss, valid_loss, valid_mae, valid_corr, valid_acc7, valid_acc5, valid_acc2_non_zero, valid_f_score_non_zero, valid_acc2, valid_f_score, test_mae, test_corr, test_acc7, test_acc5, test_acc2_non_zero, test_f_score_non_zero, test_acc2, test_f_score
+            )
+        )
+
+        if args.diagnostic_repeat_eval_times > 0:
+            for repeat_id in range(int(args.diagnostic_repeat_eval_times)):
+                repeat_mae, repeat_corr, repeat_acc7, repeat_acc5, repeat_acc2_non_zero, repeat_f_score_non_zero, repeat_acc2, repeat_f_score, repeat_mask_info = test_score_model(
+                    model, test_data_loader, nums=args.test_nums, return_mask_info=True
+                )
+                print(
+                    "REPEAT_EVAL epoch:{}, repeat_id:{}, test_mae:{:.4f}, test_corr:{:.4f}, test_acc7:{:.4f}, test_acc5:{:.4f}, test_acc2_non_zero:{:.4f}, test_f_score_non_zero:{:.4f}, test_acc2:{:.4f}, test_f_score:{:.4f}, actual_missing_rate:{:.4f}, average_available_modalities:{:.4f}, mask_hash:{}".format(
+                        epoch_i, repeat_id, repeat_mae, repeat_corr, repeat_acc7, repeat_acc5, repeat_acc2_non_zero, repeat_f_score_non_zero, repeat_acc2, repeat_f_score, repeat_mask_info["actual_missing_rate"], repeat_mask_info["average_available_modalities"], repeat_mask_info["mask_hash"]
+                    )
+                )
 
 
         valid_losses.append(valid_loss)
@@ -698,5 +755,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
