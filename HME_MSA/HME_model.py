@@ -282,7 +282,118 @@ class HME(BertPreTrainedModel):
         self.fusion_all.add_module('fusion_layer_all_dropout', nn.Dropout(self.dropout))
         self.fusion_all.add_module('fusion_layer_all_activation', self.activation)
         self.fusion_all.add_module('fusion_layer_all_all', nn.Linear(in_features=self.d_l*2, out_features=self.output_dim))  
+        self.use_metric_mt = bool(getattr(args, "use_metric_mt", 0))
+        self.use_missing_prompt = bool(getattr(args, "use_missing_prompt", 0))
+        self.use_reliability_gate = bool(getattr(args, "use_reliability_gate", 0))
+        self.missing_prompt_mode = getattr(args, "missing_prompt_mode", "add")
+        self.fusion_hidden_dim = self.d_l * 4
+
+        if self.use_metric_mt:
+            self.mt_binary_head = nn.Linear(self.fusion_hidden_dim, 1)
+            self.mt_ordinal_head = nn.Linear(self.fusion_hidden_dim, 7)
+
+        if self.use_missing_prompt:
+            prompt_dim = int(getattr(args, "missing_prompt_dim", 0) or self.d_l)
+            self.missing_pattern_embedding = nn.Embedding(8, prompt_dim)
+            if prompt_dim == self.d_l:
+                self.missing_prompt_proj = nn.Identity()
+            else:
+                self.missing_prompt_proj = nn.Linear(prompt_dim, self.d_l)
+            self.missing_prompt_dropout = nn.Dropout(float(getattr(args, "missing_prompt_dropout", 0.1)))
+
+        if self.use_reliability_gate:
+            self.rg_mode = getattr(args, "rg_mode", "token_reweight")
+            if self.rg_mode not in ["token_reweight", "token_residual"]:
+                raise ValueError("RG-HME v2 supports rg_mode in ['token_reweight', 'token_residual']")
+            self.rg_temperature = float(getattr(args, "rg_temperature", 1.0))
+            self.rg_residual_scale = float(getattr(args, "rg_residual_scale", 0.5))
+            self.rg_use_missing_mask = bool(getattr(args, "rg_use_missing_mask", 1))
+            self.rg_use_uncertainty = bool(getattr(args, "rg_use_uncertainty", 1))
+            self.rg_use_token_stats = bool(getattr(args, "rg_use_token_stats", 1))
+            rg_input_dim = 0
+            if self.rg_use_missing_mask:
+                rg_input_dim += 3
+            if self.rg_use_uncertainty:
+                rg_input_dim += 3
+            if self.rg_use_token_stats:
+                rg_input_dim += 8
+            if rg_input_dim == 0:
+                rg_input_dim = 1
+            self.rg_context_fallback_dim = rg_input_dim
+            self.reliability_router = nn.Sequential(
+                nn.Linear(rg_input_dim, int(getattr(args, "rg_hidden_dim", 128))),
+                nn.GELU(),
+                nn.Dropout(float(getattr(args, "rg_dropout", 0.1))),
+                nn.Linear(int(getattr(args, "rg_hidden_dim", 128)), 4),
+            )
         self.init_weights()
+        if self.use_reliability_gate:
+            nn.init.zeros_(self.reliability_router[-1].weight)
+            nn.init.zeros_(self.reliability_router[-1].bias)
+
+    def apply_missing_prompt(self, all_embed, ps):
+        if not self.use_missing_prompt:
+            return all_embed
+        if self.missing_prompt_mode != "add":
+            raise ValueError("missing_prompt_mode='concat' is reserved; use 'add' for innovation v1")
+
+        pattern_id = (
+            ps[:, 0].long() * 4
+            + ps[:, 1].long() * 2
+            + ps[:, 2].long()
+        ).clamp(0, 7)
+        missing_prompt = self.missing_pattern_embedding(pattern_id)
+        missing_prompt = self.missing_prompt_proj(missing_prompt)
+        missing_prompt = self.missing_prompt_dropout(missing_prompt)
+        return all_embed + missing_prompt.unsqueeze(0)
+
+    def add_metric_outputs(self, res, hidden):
+        if self.use_metric_mt:
+            res["mt_binary_logits"] = self.mt_binary_head(hidden).squeeze(-1)
+            res["mt_ordinal_logits"] = self.mt_ordinal_head(hidden)
+        return res
+
+    def summarize_uncertainty(self, std_l, std_a, std_v):
+        std_values = []
+        for std in [std_l, std_a, std_v]:
+            if std is None:
+                return None
+            std_values.append(std.reshape(std.shape[0], -1).mean(dim=1, keepdim=True))
+        return torch.cat(std_values, dim=1)
+
+    def reliability_context(self, sall_b, ps, std_l=None, std_a=None, std_v=None):
+        features = []
+        if self.rg_use_missing_mask:
+            features.append(ps.float())
+        if self.rg_use_uncertainty:
+            uncertainty = self.summarize_uncertainty(std_l, std_a, std_v)
+            if uncertainty is not None:
+                features.append(uncertainty)
+        if self.rg_use_token_stats:
+            token_norms = torch.norm(sall_b, p=2, dim=-1)
+            token_mean = sall_b.mean(dim=1, keepdim=True)
+            token_cos = F.cosine_similarity(sall_b, token_mean.expand_as(sall_b), dim=-1)
+            features.extend([token_norms, token_cos])
+        if not features:
+            return sall_b.new_zeros((sall_b.shape[0], self.rg_context_fallback_dim))
+        return torch.cat(features, dim=1)
+
+    def apply_reliability_gate(self, all_embed, ps, std_l=None, std_a=None, std_v=None):
+        if not self.use_reliability_gate:
+            return all_embed, None
+        sall_b = all_embed.permute(1, 0, 2)
+        context = self.reliability_context(sall_b, ps, std_l, std_a, std_v)
+        logits = self.reliability_router(context)
+        temperature = max(self.rg_temperature, 1e-6)
+        router_weights = torch.softmax(logits / temperature, dim=-1)
+        if self.rg_mode == "token_reweight":
+            sall_rg = sall_b * (1.0 + self.rg_residual_scale * router_weights.unsqueeze(-1))
+        elif self.rg_mode == "token_residual":
+            weighted_context = torch.sum(router_weights.unsqueeze(-1) * sall_b, dim=1)
+            sall_rg = sall_b + self.rg_residual_scale * weighted_context.unsqueeze(1)
+        else:
+            raise ValueError(f"Unsupported rg_mode: {self.rg_mode}")
+        return sall_rg.permute(1, 0, 2), router_weights
         
     def Get_Modality_Network(self, modality='l'):
         if modality in ['ll', 'al', 'vl']:
@@ -457,6 +568,8 @@ class HME(BertPreTrainedModel):
         refine_vs = self.ATTN_V(last_x_v, encoding_v_p, std_v_p, self.LB, self.UB)
 
         all_embed = torch.stack((refine_ls, refine_as, refine_vs, hyper_all), dim=0)
+        all_embed = self.apply_missing_prompt(all_embed, ps)
+        all_embed, router_weights = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
         hidden = self.transformer_encoder_all(all_embed)
         hidden = torch.cat((hidden[0], hidden[1], hidden[2], hidden[3]), dim=1)
         output = self.fusion_all(hidden)
@@ -468,6 +581,9 @@ class HME(BertPreTrainedModel):
                 "predictions": output,
                 "info_losses": info_losses,
         }
+        if router_weights is not None:
+            res["router_weights"] = router_weights
+        res = self.add_metric_outputs(res, hidden)
 
         
         return res
@@ -564,6 +680,8 @@ class HME(BertPreTrainedModel):
         refine_vs = self.ATTN_V(last_x_v, encoding_v_p, std_v_p, self.LB, self.UB)
 
         all_embed = torch.stack((refine_ls, refine_as, refine_vs, hyper_all), dim=0)
+        all_embed = self.apply_missing_prompt(all_embed, ps)
+        all_embed, router_weights = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
         hidden = self.transformer_encoder_all(all_embed)
         hidden = torch.cat((hidden[0], hidden[1], hidden[2], hidden[3]), dim=1)
         output = self.fusion_all(hidden)
@@ -575,6 +693,9 @@ class HME(BertPreTrainedModel):
                 "predictions": output,
                 "info_losses": info_losses,
         }
+        if router_weights is not None:
+            res["router_weights"] = router_weights
+        res = self.add_metric_outputs(res, hidden)
 
         return res
        

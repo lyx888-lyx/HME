@@ -7,6 +7,7 @@ import pickle
 import os
 import argparse
 import hashlib
+import csv
 import numpy as np
 from typing import *
 from utils import *
@@ -179,7 +180,7 @@ def get_tokenizer(model):
         )
 
 
-def get_appropriate_dataset(data):
+def get_appropriate_dataset(data, include_indices=False):
 
     tokenizer = get_tokenizer(args.model)
 
@@ -196,15 +197,112 @@ def get_appropriate_dataset(data):
     all_label_ids = torch.tensor(
         [f.label_id for f in features], dtype=torch.float)
 
-    dataset = TensorDataset(
+    tensors = [
         all_input_ids,
         all_visual,
         all_acoustic,
         all_input_mask,
         all_segment_ids,
         all_label_ids,
-    )
+    ]
+    if include_indices:
+        tensors.append(torch.arange(len(features), dtype=torch.long))
+    dataset = TensorDataset(*tensors)
     return dataset
+
+
+def get_eval_mask_path(split_name, num_samples):
+    mask_dir = args.eval_mask_dir
+    os.makedirs(mask_dir, exist_ok=True)
+    mr = str(args.missing_rate)
+    return os.path.join(
+        mask_dir,
+        f"{args.dataset}_{split_name}_mr{mr}_seed{args.seed}_evalseed{args.eval_mask_seed}_n{num_samples}.npy",
+    )
+
+
+def mask_distribution(mask):
+    pattern_ids = mask[:, 0].astype(int) * 4 + mask[:, 1].astype(int) * 2 + mask[:, 2].astype(int)
+    counts = {int(i): int(np.sum(pattern_ids == i)) for i in range(8)}
+    return {
+        "actual_missing_rate": float(1.0 - np.sum(mask) / (mask.shape[0] * mask.shape[1])),
+        "all_available": counts[7],
+        "only_L": counts[4],
+        "only_A": counts[2],
+        "only_V": counts[1],
+        "L_A": counts[6],
+        "L_V": counts[5],
+        "A_V": counts[3],
+        "zero_modality": counts[0],
+        "pattern_counts": counts,
+    }
+
+
+def load_or_create_eval_mask(split_name, num_samples):
+    path = get_eval_mask_path(split_name, num_samples)
+    if os.path.exists(path):
+        mask = np.load(path)
+        if mask.shape != (num_samples, 3):
+            message = f"Fixed eval mask shape mismatch for {path}: got {mask.shape}, expected {(num_samples, 3)}"
+            if int(args.save_eval_masks):
+                print(message + "; regenerating.")
+            else:
+                raise ValueError(message)
+        else:
+            print(f"Loaded fixed eval mask: {path}")
+            return mask
+
+    rng_state = np.random.get_state()
+    np.random.seed(int(args.eval_mask_seed) + int(hashlib.sha256(split_name.encode("utf-8")).hexdigest()[:8], 16) % 100000)
+    try:
+        mask = generate_missing_matrix(num_samples, 3, missing_rate=args.missing_rate)
+    finally:
+        np.random.set_state(rng_state)
+    if int(args.save_eval_masks):
+        np.save(path, mask)
+        print(f"Saved fixed eval mask: {path}")
+    return mask
+
+
+def print_eval_mask_stats(split_name, mask):
+    stats = mask_distribution(mask)
+    print(
+        "FIXED_EVAL_MASK split:{}, expected_mr:{:.4f}, actual_mr:{:.4f}, all_available:{}, only_L:{}, only_A:{}, only_V:{}, L_A:{}, L_V:{}, A_V:{}, zero_modality:{}, pattern_counts:{}".format(
+            split_name,
+            args.missing_rate,
+            stats["actual_missing_rate"],
+            stats["all_available"],
+            stats["only_L"],
+            stats["only_A"],
+            stats["only_V"],
+            stats["L_A"],
+            stats["L_V"],
+            stats["A_V"],
+            stats["zero_modality"],
+            stats["pattern_counts"],
+        )
+    )
+    if stats["zero_modality"] > 0:
+        print(f"WARNING: fixed eval mask for {split_name} has {stats['zero_modality']} zero-modality samples")
+
+
+def split_batch(batch):
+    batch = tuple(t.to(DEVICE) for t in batch)
+    if len(batch) == 7:
+        input_ids, visual, acoustic, input_mask, segment_ids, label_ids, sample_indices = batch
+    else:
+        input_ids, visual, acoustic, input_mask, segment_ids, label_ids = batch
+        sample_indices = None
+    return input_ids, visual, acoustic, input_mask, segment_ids, label_ids, sample_indices
+
+
+def get_batch_ps(ps, batch_idx, batch_size, sample_indices=None, split_name=None):
+    if int(args.fixed_eval_mask) and split_name in getattr(args, "fixed_eval_masks", {}) and sample_indices is not None:
+        fixed_mask = args.fixed_eval_masks[split_name]
+        indices = sample_indices.detach().cpu().numpy()
+        return torch.as_tensor(fixed_mask[indices], device=DEVICE)
+    batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
+    return torch.as_tensor(batch_ps, device=DEVICE)
 
 
 def set_up_data_loader():
@@ -215,9 +313,10 @@ def set_up_data_loader():
     dev_data = data["dev"]
     test_data = data["test"]
 
+    use_fixed_eval = int(args.fixed_eval_mask) == 1
     train_dataset = get_appropriate_dataset(train_data)
-    dev_dataset = get_appropriate_dataset(dev_data)
-    test_dataset = get_appropriate_dataset(test_data)
+    dev_dataset = get_appropriate_dataset(dev_data, include_indices=use_fixed_eval)
+    test_dataset = get_appropriate_dataset(test_data, include_indices=use_fixed_eval)
 
     num_train_optimization_steps = (
         int(
@@ -231,12 +330,24 @@ def set_up_data_loader():
         train_dataset, batch_size=args.train_batch_size, shuffle=True
     )
 
+    eval_shuffle = bool(int(args.eval_shuffle))
+    if use_fixed_eval:
+        eval_shuffle = False
+        args.fixed_eval_masks = {
+            "valid": load_or_create_eval_mask("valid", len(dev_dataset)),
+            "test": load_or_create_eval_mask("test", len(test_dataset)),
+        }
+        print_eval_mask_stats("valid", args.fixed_eval_masks["valid"])
+        print_eval_mask_stats("test", args.fixed_eval_masks["test"])
+    else:
+        args.fixed_eval_masks = {}
+
     dev_dataloader = DataLoader(
-        dev_dataset, batch_size=args.dev_batch_size, shuffle=True
+        dev_dataset, batch_size=args.dev_batch_size, shuffle=eval_shuffle
     )
 
     test_dataloader = DataLoader(
-        test_dataset, batch_size=args.test_batch_size, shuffle=True,
+        test_dataset, batch_size=args.test_batch_size, shuffle=eval_shuffle,
     )
 
     return (
@@ -371,6 +482,40 @@ parser.add_argument('--lr_warmup', type=int, default=1)
 parser.add_argument('--weight_decay', type=float, default=5e-4)
 parser.add_argument('--diagnostic_repeat_eval_times', type=int, default=0,
                     help='diagnostic only: repeat test evaluation after each epoch')
+parser.add_argument('--use_reliability_gate', type=int, default=0,
+                    help='enable reliability-gated final fusion')
+parser.add_argument('--rg_hidden_dim', type=int, default=128)
+parser.add_argument('--rg_dropout', type=float, default=0.1)
+parser.add_argument('--rg_temperature', type=float, default=1.0)
+parser.add_argument('--rg_residual_scale', type=float, default=0.5)
+parser.add_argument('--rg_use_missing_mask', type=int, default=1)
+parser.add_argument('--rg_use_uncertainty', type=int, default=1)
+parser.add_argument('--rg_use_token_stats', type=int, default=1)
+parser.add_argument('--rg_mode', type=str, default='token_reweight',
+                    choices=['token_reweight', 'token_residual', 'token_softmax'])
+parser.add_argument('--use_metric_mt', type=int, default=0,
+                    help='enable metric-aligned auxiliary heads')
+parser.add_argument('--mt_binary_weight', type=float, default=0.2)
+parser.add_argument('--mt_ordinal_weight', type=float, default=0.1)
+parser.add_argument('--mt_margin_weight', type=float, default=0.05)
+parser.add_argument('--mt_corr_weight', type=float, default=0.0)
+parser.add_argument('--mt_nonzero_only', type=int, default=1)
+parser.add_argument('--mt_margin_value', type=float, default=0.2)
+parser.add_argument('--use_missing_prompt', type=int, default=0,
+                    help='enable 3-bit missing-pattern prompt')
+parser.add_argument('--missing_prompt_dim', type=int, default=0,
+                    help='0 means use d_l')
+parser.add_argument('--missing_prompt_dropout', type=float, default=0.1)
+parser.add_argument('--missing_prompt_mode', type=str, default='add', choices=['add', 'concat'])
+parser.add_argument('--fixed_eval_mask', type=int, default=0)
+parser.add_argument('--eval_mask_seed', type=int, default=2026)
+parser.add_argument('--eval_shuffle', type=int, default=1)
+parser.add_argument('--save_eval_masks', type=int, default=1)
+parser.add_argument('--eval_mask_dir', type=str, default='../repro_outputs/hme_innovation_v2_rg/eval_masks')
+parser.add_argument('--export_epoch_metrics', type=int, default=0)
+parser.add_argument('--epoch_metrics_path', type=str, default='')
+parser.add_argument('--select_metric', type=str, default='valid_mae',
+                    choices=['valid_loss', 'valid_mae', 'valid_acc2_non_zero', 'valid_f1_non_zero'])
 
 
 args = parser.parse_args()
@@ -410,6 +555,88 @@ else:
 args.output_dim = 1
 
 
+def compute_metric_mt_loss(outputs, predictions, label_ids):
+    zero = predictions.new_tensor(0.0)
+    binary_loss = zero
+    ordinal_loss = zero
+    margin_loss = zero
+    corr_loss = zero
+
+    if not int(args.use_metric_mt):
+        return binary_loss, ordinal_loss, margin_loss, corr_loss
+
+    labels = label_ids.view(-1)
+    preds = predictions.view(-1)
+
+    if "mt_binary_logits" in outputs:
+        binary_logits = outputs["mt_binary_logits"].view(-1)
+        binary_mask = labels != 0 if int(args.mt_nonzero_only) else torch.ones_like(labels, dtype=torch.bool)
+        if binary_mask.any():
+            binary_targets = (labels[binary_mask] > 0).float()
+            binary_loss = nn.BCEWithLogitsLoss()(binary_logits[binary_mask], binary_targets)
+
+    if "mt_ordinal_logits" in outputs:
+        ordinal_targets = torch.clamp(torch.round(labels.detach()).long() + 3, min=0, max=6)
+        ordinal_loss = CrossEntropyLoss()(outputs["mt_ordinal_logits"], ordinal_targets)
+
+    margin_mask = labels != 0
+    if margin_mask.any():
+        signed_margin = torch.where(
+            labels[margin_mask] > 0,
+            torch.relu(predictions.new_tensor(args.mt_margin_value) - preds[margin_mask]),
+            torch.relu(predictions.new_tensor(args.mt_margin_value) + preds[margin_mask]),
+        )
+        margin_loss = signed_margin.mean()
+
+    if float(args.mt_corr_weight) > 0:
+        pred_centered = preds - preds.mean()
+        label_centered = labels - labels.mean()
+        denom = torch.sqrt((pred_centered ** 2).sum() * (label_centered ** 2).sum() + 1e-8)
+        if denom.item() > 0:
+            corr_loss = 1.0 - (pred_centered * label_centered).sum() / denom
+
+    return binary_loss, ordinal_loss, margin_loss, corr_loss
+
+
+def selected_metric_value(metrics, valid_loss):
+    values = {
+        "valid_loss": valid_loss,
+        "valid_mae": metrics["valid_mae"],
+        "valid_acc2_non_zero": metrics["valid_acc2_non_zero"],
+        "valid_f1_non_zero": metrics["valid_f_score_non_zero"],
+    }
+    return values[args.select_metric]
+
+
+def is_better_selected(value, best_value):
+    if best_value is None:
+        return True
+    if args.select_metric in ("valid_loss", "valid_mae"):
+        return value < best_value
+    return value > best_value
+
+
+def export_epoch_metrics(row):
+    if not int(args.export_epoch_metrics) or not args.epoch_metrics_path:
+        return
+    path = args.epoch_metrics_path
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fieldnames = [
+        "epoch", "train_loss", "valid_loss", "base_loss", "binary_loss", "ordinal_loss", "margin_loss", "total_loss",
+        "valid_mae", "valid_corr", "valid_acc7", "valid_acc5", "valid_acc2_non_zero", "valid_f_score_non_zero", "valid_acc2", "valid_f_score",
+        "test_mae", "test_corr", "test_acc7", "test_acc5", "test_acc2_non_zero", "test_f_score_non_zero", "test_acc2", "test_f_score",
+        "selected_metric_value", "is_best_by_selected_metric", "rg_w_0", "rg_w_1", "rg_w_2", "rg_w_3",
+    ]
+    write_header = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({name: row.get(name, "") for name in fieldnames})
+
+
 def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
     no_decay = ['bias', 'LayerNorm.weight']
     optimizer_grouped_parameters = [
@@ -422,19 +649,26 @@ def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
  
     model.train()
     tr_loss = 0
+    base_loss_total = 0
+    binary_loss_total = 0
+    ordinal_loss_total = 0
+    margin_loss_total = 0
+    rg_weight_total = torch.zeros(4, device=DEVICE)
+    rg_weight_count = 0
     nb_tr_steps = 0
     nums = args.train_nums
     ps = generate_missing_matrix(nums, 3, missing_rate=args.missing_rate)
+    if epoch == 0 and int(args.use_missing_prompt):
+        stats = mask_distribution(ps)
+        print(f"TRAIN_MASK_PATTERN epoch:{epoch}, pattern_counts:{stats['pattern_counts']}, zero_modality:{stats['zero_modality']}")
 
     for batch_idx, batch in enumerate(tqdm(train_dataloader, desc="Iteration")):
-        batch = tuple(t.to(DEVICE) for t in batch)
-        input_ids, visual, acoustic, input_mask, segment_ids, label_ids = batch
+        input_ids, visual, acoustic, input_mask, segment_ids, label_ids, sample_indices = split_batch(batch)
         visual = torch.squeeze(visual, 1)
         acoustic = torch.squeeze(acoustic, 1)
         batch_size = visual.shape[0]
      
-        batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-        batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
+        batch_ps = get_batch_ps(ps, batch_idx, batch_size, sample_indices=sample_indices)
         
         outputs = model(
             input_ids,
@@ -445,6 +679,15 @@ def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
             attention_mask=input_mask,
             labels=None,
         )
+        if int(args.use_reliability_gate) and "router_weights" in outputs:
+            if epoch == 0 and batch_idx == 0:
+                print(
+                    "RG_DEBUG all_embed_order:[L,A,V,H], router_weights_shape:{}".format(
+                        tuple(outputs["router_weights"].shape)
+                    )
+                )
+            rg_weight_total += outputs["router_weights"].detach().mean(dim=0)
+            rg_weight_count += 1
         
         logits_l_p = outputs['logits_l_p']
         logits_a_p = outputs['logits_a_p']
@@ -454,7 +697,15 @@ def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
         loss_fct = L1Loss()
         loss_task = loss_fct(predictions.view(-1), label_ids.view(-1))
         loss_fc_loss = (loss_fct(logits_l_p.view(-1), label_ids.view(-1)) + loss_fct(logits_a_p.view(-1), label_ids.view(-1)) + loss_fct(logits_v_p.view(-1), label_ids.view(-1))) / 3.0
-        loss_all = loss_task + 0.8*loss_fc_loss + 0.01*info_losses
+        base_loss = loss_task + 0.8*loss_fc_loss + 0.01*info_losses
+        binary_loss, ordinal_loss, margin_loss, corr_loss = compute_metric_mt_loss(outputs, predictions, label_ids)
+        loss_all = (
+            base_loss
+            + float(args.mt_binary_weight) * binary_loss
+            + float(args.mt_ordinal_weight) * ordinal_loss
+            + float(args.mt_margin_weight) * margin_loss
+            + float(args.mt_corr_weight) * corr_loss
+        )
         
         
         optimizer.zero_grad()
@@ -466,9 +717,44 @@ def train_epoch(model: nn.Module, train_dataloader: DataLoader, epoch=None):
             loss_all = loss_all / args.gradient_accumulation_step
 
         tr_loss += loss_all.item()
+        base_loss_total += base_loss.item()
+        binary_loss_total += binary_loss.item()
+        ordinal_loss_total += ordinal_loss.item()
+        margin_loss_total += margin_loss.item()
         nb_tr_steps += 1
     train_loss = tr_loss / nb_tr_steps
-    
+
+    train_epoch.last_losses = {
+        "base_loss": base_loss_total / nb_tr_steps,
+        "binary_loss": binary_loss_total / nb_tr_steps,
+        "ordinal_loss": ordinal_loss_total / nb_tr_steps,
+        "margin_loss": margin_loss_total / nb_tr_steps,
+        "total_loss": train_loss,
+    }
+    if rg_weight_count > 0:
+        train_epoch.last_rg_weights = (rg_weight_total / rg_weight_count).detach().cpu().tolist()
+        print(
+            "RG_WEIGHTS epoch:{}, w0_L:{:.4f}, w1_A:{:.4f}, w2_V:{:.4f}, w3_H:{:.4f}".format(
+                epoch,
+                train_epoch.last_rg_weights[0],
+                train_epoch.last_rg_weights[1],
+                train_epoch.last_rg_weights[2],
+                train_epoch.last_rg_weights[3],
+            )
+        )
+    else:
+        train_epoch.last_rg_weights = ["", "", "", ""]
+    if int(args.use_metric_mt):
+        print(
+            "MT_LOSSES epoch:{}, base_loss:{:.4f}, binary_loss:{:.4f}, ordinal_loss:{:.4f}, margin_loss:{:.4f}, total_loss:{:.4f}".format(
+                epoch,
+                train_epoch.last_losses["base_loss"],
+                train_epoch.last_losses["binary_loss"],
+                train_epoch.last_losses["ordinal_loss"],
+                train_epoch.last_losses["margin_loss"],
+                train_epoch.last_losses["total_loss"],
+            )
+        )
     return tr_loss / nb_tr_steps
 
 def eval_epoch(model: nn.Module, dev_dataloader: DataLoader):
@@ -480,14 +766,12 @@ def eval_epoch(model: nn.Module, dev_dataloader: DataLoader):
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(tqdm(dev_dataloader, desc="Iteration")):
-            batch = tuple(t.to(DEVICE) for t in batch)
-            input_ids, visual, acoustic, input_mask, segment_ids, label_ids = batch
+            input_ids, visual, acoustic, input_mask, segment_ids, label_ids, sample_indices = split_batch(batch)
             visual = torch.squeeze(visual, 1)
             acoustic = torch.squeeze(acoustic, 1)
             batch_size = visual.shape[0]
             # ps = generate_missing_matrix(nums, 3, missing_rate=args.missing_rate)
-            batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-            batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
+            batch_ps = get_batch_ps(ps, batch_idx, batch_size, sample_indices=sample_indices, split_name="valid")
     
             visual = torch.squeeze(visual, 1)
             acoustic = torch.squeeze(acoustic, 1)
@@ -527,25 +811,25 @@ def mask_diagnostic_info(mask):
     }
 
 
-def test_epoch(model: nn.Module, test_dataloader: DataLoader, nums=None, return_mask_info=False):
+def test_epoch(model: nn.Module, test_dataloader: DataLoader, nums=None, return_mask_info=False, split_name="test"):
     model.eval()
     preds = []
     labels = []
     nums = args.test_nums if nums is None else nums
     ps = generate_missing_matrix(nums, 3, missing_rate=args.missing_rate)
-    diag_info = mask_diagnostic_info(ps)
+    if int(args.fixed_eval_mask) and split_name in getattr(args, "fixed_eval_masks", {}):
+        diag_info = mask_diagnostic_info(args.fixed_eval_masks[split_name])
+    else:
+        diag_info = mask_diagnostic_info(ps)
     
     with torch.no_grad():
         for batch_idx, batch in enumerate(tqdm(test_dataloader, desc="Iteration")):
-            batch = tuple(t.to(DEVICE) for t in batch)
-            
-            input_ids, visual, acoustic, input_mask, segment_ids, label_ids = batch
+            input_ids, visual, acoustic, input_mask, segment_ids, label_ids, sample_indices = split_batch(batch)
             visual = torch.squeeze(visual, 1)
             acoustic = torch.squeeze(acoustic, 1)
             batch_size = visual.shape[0]
             
-            batch_ps = ps[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-            batch_ps = torch.as_tensor(batch_ps, device=DEVICE)
+            batch_ps = get_batch_ps(ps, batch_idx, batch_size, sample_indices=sample_indices, split_name=split_name)
             
             outputs = model.test(
                 input_ids,
@@ -584,12 +868,12 @@ def multiclass_acc(preds, truths):
     """
     return np.sum(np.round(preds) == np.round(truths)) / float(len(truths))
 
-def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=False, nums=None, return_mask_info=False):
+def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=False, nums=None, return_mask_info=False, split_name="test"):
 
     if return_mask_info:
-        test_preds, test_truth, mask_info = test_epoch(model, test_dataloader, nums=nums, return_mask_info=True)
+        test_preds, test_truth, mask_info = test_epoch(model, test_dataloader, nums=nums, return_mask_info=True, split_name=split_name)
     else:
-        test_preds, test_truth = test_epoch(model, test_dataloader, nums=nums)
+        test_preds, test_truth = test_epoch(model, test_dataloader, nums=nums, split_name=split_name)
         mask_info = None
     mae = np.mean(np.absolute(test_preds - test_truth))   # Average L1 distance between preds and truths
     corr = np.corrcoef(test_preds, test_truth)[0][1]
@@ -622,13 +906,13 @@ def test_score_model(model: nn.Module, test_dataloader: DataLoader, use_zero=Fal
     return metrics#, embedds, mm_labels
 
 
-def test_score_model_preserve_rng(model: nn.Module, dataloader: DataLoader, use_zero=False, nums=None):
+def test_score_model_preserve_rng(model: nn.Module, dataloader: DataLoader, use_zero=False, nums=None, split_name="test"):
     np_state = np.random.get_state()
     random_state = random.getstate()
     torch_state = torch.get_rng_state()
     cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     try:
-        return test_score_model(model, dataloader, use_zero=use_zero, nums=nums)
+        return test_score_model(model, dataloader, use_zero=use_zero, nums=nums, split_name=split_name)
     finally:
         np.random.set_state(np_state)
         random.setstate(random_state)
@@ -653,16 +937,31 @@ def train(
     patience = 10 
     patience_counter = 0
     best_valid_loss = float('inf')
+    best_selected_value = None
     
     for epoch_i in range(int(args.n_epochs)):
         train_loss = train_epoch(model, train_dataloader, epoch_i)
         valid_loss = eval_epoch(model, validation_dataloader)
         valid_mae, valid_corr, valid_acc7, valid_acc5, valid_acc2_non_zero, valid_f_score_non_zero, valid_acc2, valid_f_score = test_score_model_preserve_rng(
-            model, validation_dataloader, nums=args.dev_nums
+            model, validation_dataloader, nums=args.dev_nums, split_name="valid"
         )
         test_mae, test_corr, test_acc7, test_acc5, test_acc2_non_zero, test_f_score_non_zero, test_acc2, test_f_score= test_score_model(
-            model, test_data_loader, nums=args.test_nums
+            model, test_data_loader, nums=args.test_nums, split_name="test"
         )
+        valid_metrics = {
+            "valid_mae": valid_mae,
+            "valid_corr": valid_corr,
+            "valid_acc7": valid_acc7,
+            "valid_acc5": valid_acc5,
+            "valid_acc2_non_zero": valid_acc2_non_zero,
+            "valid_f_score_non_zero": valid_f_score_non_zero,
+            "valid_acc2": valid_acc2,
+            "valid_f_score": valid_f_score,
+        }
+        current_selected_value = selected_metric_value(valid_metrics, valid_loss)
+        is_best_selected = is_better_selected(current_selected_value, best_selected_value)
+        if is_best_selected:
+            best_selected_value = current_selected_value
 
         print(
             "epoch:{}, train_loss:{:.4f}, valid_loss:{:.4f}, test_acc2:{:.4f}".format(
@@ -682,11 +981,45 @@ def train(
                 epoch_i, train_loss, valid_loss, valid_mae, valid_corr, valid_acc7, valid_acc5, valid_acc2_non_zero, valid_f_score_non_zero, valid_acc2, valid_f_score, test_mae, test_corr, test_acc7, test_acc5, test_acc2_non_zero, test_f_score_non_zero, test_acc2, test_f_score
             )
         )
+        loss_parts = getattr(train_epoch, "last_losses", {})
+        rg_weights = getattr(train_epoch, "last_rg_weights", ["", "", "", ""])
+        export_epoch_metrics({
+            "epoch": epoch_i,
+            "train_loss": train_loss,
+            "valid_loss": valid_loss,
+            "base_loss": loss_parts.get("base_loss", train_loss),
+            "binary_loss": loss_parts.get("binary_loss", 0.0),
+            "ordinal_loss": loss_parts.get("ordinal_loss", 0.0),
+            "margin_loss": loss_parts.get("margin_loss", 0.0),
+            "total_loss": loss_parts.get("total_loss", train_loss),
+            "valid_mae": valid_mae,
+            "valid_corr": valid_corr,
+            "valid_acc7": valid_acc7,
+            "valid_acc5": valid_acc5,
+            "valid_acc2_non_zero": valid_acc2_non_zero,
+            "valid_f_score_non_zero": valid_f_score_non_zero,
+            "valid_acc2": valid_acc2,
+            "valid_f_score": valid_f_score,
+            "test_mae": test_mae,
+            "test_corr": test_corr,
+            "test_acc7": test_acc7,
+            "test_acc5": test_acc5,
+            "test_acc2_non_zero": test_acc2_non_zero,
+            "test_f_score_non_zero": test_f_score_non_zero,
+            "test_acc2": test_acc2,
+            "test_f_score": test_f_score,
+            "selected_metric_value": current_selected_value,
+            "is_best_by_selected_metric": int(is_best_selected),
+            "rg_w_0": rg_weights[0],
+            "rg_w_1": rg_weights[1],
+            "rg_w_2": rg_weights[2],
+            "rg_w_3": rg_weights[3],
+        })
 
         if args.diagnostic_repeat_eval_times > 0:
             for repeat_id in range(int(args.diagnostic_repeat_eval_times)):
                 repeat_mae, repeat_corr, repeat_acc7, repeat_acc5, repeat_acc2_non_zero, repeat_f_score_non_zero, repeat_acc2, repeat_f_score, repeat_mask_info = test_score_model(
-                    model, test_data_loader, nums=args.test_nums, return_mask_info=True
+                    model, test_data_loader, nums=args.test_nums, return_mask_info=True, split_name="test"
                 )
                 print(
                     "REPEAT_EVAL epoch:{}, repeat_id:{}, test_mae:{:.4f}, test_corr:{:.4f}, test_acc7:{:.4f}, test_acc5:{:.4f}, test_acc2_non_zero:{:.4f}, test_f_score_non_zero:{:.4f}, test_acc2:{:.4f}, test_f_score:{:.4f}, actual_missing_rate:{:.4f}, average_available_modalities:{:.4f}, mask_hash:{}".format(
