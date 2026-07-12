@@ -47,6 +47,70 @@ BERT_PRETRAINED_MODEL_ARCHIVE_LIST = [
 ]
 
 
+class GlobalMemoryBank:
+    def __init__(self, dim, max_size=4096, min_size=256, topk=16, temperature=0.1, detach_update=True):
+        self.dim = int(dim)
+        self.max_size = int(max_size)
+        self.min_size = int(min_size)
+        self.topk = int(topk)
+        self.temperature = max(float(temperature), 1e-6)
+        self.detach_update = bool(detach_update)
+        self.modalities = ["L", "A", "V"]
+        self.memory = {
+            name: {"keys": [], "values": [], "labels": [], "label_buckets": []}
+            for name in self.modalities
+        }
+
+    def size(self, modality):
+        return len(self.memory[modality]["keys"])
+
+    def sizes(self):
+        return {name: self.size(name) for name in self.modalities}
+
+    def update(self, modality, representations, available_mask, labels=None):
+        if modality not in self.memory:
+            raise ValueError(f"Unknown memory modality: {modality}")
+        if self.detach_update:
+            representations = representations.detach()
+        reps = representations[available_mask.bool()]
+        if labels is not None:
+            labels = labels.detach().view(-1)[available_mask.bool()].cpu()
+
+        bank = self.memory[modality]
+        for idx in range(reps.shape[0]):
+            value = reps[idx].detach().cpu().float()
+            key = F.normalize(value, dim=0)
+            bank["keys"].append(key)
+            bank["values"].append(value)
+            if labels is not None:
+                label_value = float(labels[idx].item())
+                bank["labels"].append(label_value)
+                bank["label_buckets"].append(int(max(0, min(6, round(label_value) + 3))))
+            else:
+                bank["labels"].append(None)
+                bank["label_buckets"].append(None)
+
+        overflow = len(bank["keys"]) - self.max_size
+        if overflow > 0:
+            for field in ["keys", "values", "labels", "label_buckets"]:
+                del bank[field][:overflow]
+
+    def retrieve(self, modality, queries):
+        if self.size(modality) < self.min_size:
+            return None
+        bank = self.memory[modality]
+        keys = torch.stack(bank["keys"], dim=0).to(device=queries.device, dtype=queries.dtype)
+        values = torch.stack(bank["values"], dim=0).to(device=queries.device, dtype=queries.dtype)
+        query = F.normalize(queries, dim=-1)
+        sim = torch.matmul(query, keys.t())
+        k = min(self.topk, sim.shape[1])
+        sim_topk, indices = torch.topk(sim, k=k, dim=1)
+        weights = torch.softmax(sim_topk / self.temperature, dim=1)
+        retrieved = torch.sum(values[indices] * weights.unsqueeze(-1), dim=1)
+        confidence = sim_topk.max(dim=1).values
+        return retrieved, confidence, k
+
+
 ACT2FN = {
     "gelu": gelu,
     "relu": torch.nn.functional.relu,
@@ -285,8 +349,10 @@ class HME(BertPreTrainedModel):
         self.use_metric_mt = bool(getattr(args, "use_metric_mt", 0))
         self.use_missing_prompt = bool(getattr(args, "use_missing_prompt", 0))
         self.use_reliability_gate = bool(getattr(args, "use_reliability_gate", 0))
+        self.use_global_memory = bool(getattr(args, "use_global_memory", 0))
         self.missing_prompt_mode = getattr(args, "missing_prompt_mode", "add")
         self.fusion_hidden_dim = self.d_l * 4
+        self.current_epoch = 0
 
         if self.use_metric_mt:
             self.mt_binary_head = nn.Linear(self.fusion_hidden_dim, 1)
@@ -301,6 +367,32 @@ class HME(BertPreTrainedModel):
                 self.missing_prompt_proj = nn.Linear(prompt_dim, self.d_l)
             self.missing_prompt_dropout = nn.Dropout(float(getattr(args, "missing_prompt_dropout", 0.1)))
 
+        if self.use_global_memory:
+            self.gm_mode = getattr(args, "gm_mode", "blend")
+            if self.gm_mode not in ["blend", "add", "gate"]:
+                raise ValueError("GM-HME v3 supports gm_mode in ['blend', 'add', 'gate']")
+            self.gm_blend = float(getattr(args, "gm_blend", 0.3))
+            self.gm_warmup_epochs = int(getattr(args, "gm_warmup_epochs", 1))
+            self.gm_update_train_only = bool(getattr(args, "gm_update_train_only", 1))
+            self.gm_eval_freeze = bool(getattr(args, "gm_eval_freeze", 1))
+            self.gm_detach_update = bool(getattr(args, "gm_detach_update", 1))
+            self.gm_use_available_only = bool(getattr(args, "gm_use_available_only", 1))
+            self.gm_use_label_bucket = bool(getattr(args, "gm_use_label_bucket", 0))
+            self.gm_label_bucket_weight = float(getattr(args, "gm_label_bucket_weight", 0.0))
+            self.gm_use_confidence_gate = bool(getattr(args, "gm_use_confidence_gate", 1))
+            self.gm_confidence_threshold = float(getattr(args, "gm_confidence_threshold", 0.0))
+            self.gm_memory = GlobalMemoryBank(
+                dim=self.d_l,
+                max_size=int(getattr(args, "gm_max_size", 4096)),
+                min_size=int(getattr(args, "gm_min_size", 256)),
+                topk=int(getattr(args, "gm_topk", 16)),
+                temperature=float(getattr(args, "gm_temperature", 0.1)),
+                detach_update=self.gm_detach_update,
+            )
+            self.gm_dropout = nn.Dropout(float(getattr(args, "gm_dropout", 0.1)))
+            if self.gm_mode == "add":
+                self.gm_add_proj = nn.Linear(self.d_l, self.d_l)
+
         if self.use_reliability_gate:
             self.rg_mode = getattr(args, "rg_mode", "token_reweight")
             if self.rg_mode not in ["token_reweight", "token_residual"]:
@@ -310,6 +402,11 @@ class HME(BertPreTrainedModel):
             self.rg_use_missing_mask = bool(getattr(args, "rg_use_missing_mask", 1))
             self.rg_use_uncertainty = bool(getattr(args, "rg_use_uncertainty", 1))
             self.rg_use_token_stats = bool(getattr(args, "rg_use_token_stats", 1))
+            self.rg_adaptive_scale = bool(getattr(args, "rg_adaptive_scale", 0))
+            self.rg_min_alpha = float(getattr(args, "rg_min_alpha", 0.0))
+            self.rg_max_alpha = float(getattr(args, "rg_max_alpha", 1.0))
+            self.rg_condition_on_mr = bool(getattr(args, "rg_condition_on_mr", 1))
+            self.rg_condition_on_missing_count = bool(getattr(args, "rg_condition_on_missing_count", 1))
             rg_input_dim = 0
             if self.rg_use_missing_mask:
                 rg_input_dim += 3
@@ -326,10 +423,37 @@ class HME(BertPreTrainedModel):
                 nn.Dropout(float(getattr(args, "rg_dropout", 0.1))),
                 nn.Linear(int(getattr(args, "rg_hidden_dim", 128)), 4),
             )
+            if self.rg_adaptive_scale:
+                alpha_input_dim = rg_input_dim
+                if self.rg_condition_on_mr:
+                    alpha_input_dim += 1
+                if self.rg_condition_on_missing_count:
+                    alpha_input_dim += 1
+                alpha_hidden_dim = int(getattr(args, "rg_alpha_hidden_dim", 64))
+                self.rg_alpha_mlp = nn.Sequential(
+                    nn.Linear(alpha_input_dim, alpha_hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(float(getattr(args, "rg_dropout", 0.1))),
+                    nn.Linear(alpha_hidden_dim, 1),
+                )
         self.init_weights()
+        if self.use_global_memory and getattr(self, "gm_mode", "") == "add":
+            nn.init.zeros_(self.gm_add_proj.weight)
+            nn.init.zeros_(self.gm_add_proj.bias)
         if self.use_reliability_gate:
             nn.init.zeros_(self.reliability_router[-1].weight)
             nn.init.zeros_(self.reliability_router[-1].bias)
+            if self.rg_adaptive_scale:
+                self.reset_adaptive_rg_identity()
+
+    def reset_adaptive_rg_identity(self):
+        if not (self.use_reliability_gate and getattr(self, "rg_adaptive_scale", False)):
+            return
+        if bool(getattr(self.args, "rg_identity_init", 1)):
+            nn.init.zeros_(self.rg_alpha_mlp[-1].weight)
+        else:
+            nn.init.normal_(self.rg_alpha_mlp[-1].weight, mean=0.0, std=1e-3)
+        nn.init.constant_(self.rg_alpha_mlp[-1].bias, float(getattr(self.args, "rg_alpha_init_bias", -3.0)))
 
     def apply_missing_prompt(self, all_embed, ps):
         if not self.use_missing_prompt:
@@ -378,22 +502,40 @@ class HME(BertPreTrainedModel):
             return sall_b.new_zeros((sall_b.shape[0], self.rg_context_fallback_dim))
         return torch.cat(features, dim=1)
 
+    def reliability_alpha_context(self, context, ps):
+        features = [context]
+        if self.rg_condition_on_mr:
+            mr = context.new_full((context.shape[0], 1), float(self.missing_rate))
+            features.append(mr)
+        if self.rg_condition_on_missing_count:
+            missing_count = 3.0 - ps.float().sum(dim=1, keepdim=True)
+            features.append(missing_count / 3.0)
+        return torch.cat(features, dim=1)
+
     def apply_reliability_gate(self, all_embed, ps, std_l=None, std_a=None, std_v=None):
         if not self.use_reliability_gate:
-            return all_embed, None
+            return all_embed, {}
         sall_b = all_embed.permute(1, 0, 2)
         context = self.reliability_context(sall_b, ps, std_l, std_a, std_v)
         logits = self.reliability_router(context)
         temperature = max(self.rg_temperature, 1e-6)
         router_weights = torch.softmax(logits / temperature, dim=-1)
+        gate_info = {"router_weights": router_weights}
         if self.rg_mode == "token_reweight":
             sall_rg = sall_b * (1.0 + self.rg_residual_scale * router_weights.unsqueeze(-1))
         elif self.rg_mode == "token_residual":
             weighted_context = torch.sum(router_weights.unsqueeze(-1) * sall_b, dim=1)
-            sall_rg = sall_b + self.rg_residual_scale * weighted_context.unsqueeze(1)
+            if self.rg_adaptive_scale:
+                alpha_input = self.reliability_alpha_context(context, ps)
+                alpha = torch.sigmoid(self.rg_alpha_mlp(alpha_input)).squeeze(-1)
+                alpha = torch.clamp(alpha, min=self.rg_min_alpha, max=self.rg_max_alpha)
+                sall_rg = sall_b + alpha.view(-1, 1, 1) * self.rg_residual_scale * weighted_context.unsqueeze(1)
+                gate_info["rg_alpha"] = alpha
+            else:
+                sall_rg = sall_b + self.rg_residual_scale * weighted_context.unsqueeze(1)
         else:
             raise ValueError(f"Unsupported rg_mode: {self.rg_mode}")
-        return sall_rg.permute(1, 0, 2), router_weights
+        return sall_rg.permute(1, 0, 2), gate_info
         
     def Get_Modality_Network(self, modality='l'):
         if modality in ['ll', 'al', 'vl']:
@@ -476,6 +618,79 @@ class HME(BertPreTrainedModel):
         
         return mean_embeddings 
 
+    def set_current_epoch(self, epoch):
+        self.current_epoch = int(epoch)
+
+    def empty_gm_stats(self, like_tensor):
+        zero = like_tensor.new_tensor(0.0)
+        stats = {}
+        sizes = self.gm_memory.sizes() if self.use_global_memory else {"L": 0, "A": 0, "V": 0}
+        for name in ["L", "A", "V"]:
+            stats[f"gm_size_{name}"] = sizes.get(name, 0)
+            stats[f"gm_conf_{name}_mean"] = zero
+            stats[f"gm_gate_{name}_mean"] = zero
+            stats[f"gm_active_ratio_{name}"] = zero
+        return stats
+
+    def apply_global_memory(self, base_reprs, enhanced_reprs, ps, labels=None, update_memory=False):
+        if not self.use_global_memory:
+            return enhanced_reprs, {}
+
+        names = ["L", "A", "V"]
+        outputs = []
+        stats = {}
+        active = int(getattr(self, "current_epoch", 0)) >= self.gm_warmup_epochs
+
+        for idx, (name, base_repr, enhanced_repr) in enumerate(zip(names, base_reprs, enhanced_reprs)):
+            available = ps[:, idx].float()
+            retrieved = None
+            confidence = base_repr.new_zeros(base_repr.shape[0])
+            gate = base_repr.new_zeros(base_repr.shape[0])
+            topk_used = 0
+
+            result = self.gm_memory.retrieve(name, base_repr) if active else None
+            if result is not None:
+                retrieved, confidence, topk_used = result
+                if self.gm_use_confidence_gate:
+                    gate = torch.clamp((confidence + 1.0) / 2.0, min=0.0, max=1.0)
+                    if self.gm_confidence_threshold > 0:
+                        gate = gate * (confidence >= self.gm_confidence_threshold).float()
+                else:
+                    gate = torch.ones_like(confidence)
+                if self.gm_use_available_only:
+                    gate = gate * available
+
+                contribution = self.gm_dropout(retrieved)
+                scaled_gate = self.gm_blend * gate.unsqueeze(-1)
+                if self.gm_mode == "blend":
+                    enhanced_repr = (1.0 - scaled_gate) * enhanced_repr + scaled_gate * contribution
+                elif self.gm_mode == "add":
+                    enhanced_repr = enhanced_repr + scaled_gate * self.gm_add_proj(contribution)
+                elif self.gm_mode == "gate":
+                    enhanced_repr = enhanced_repr + scaled_gate * (contribution - enhanced_repr)
+
+            outputs.append(enhanced_repr)
+            stats[f"gm_size_{name}"] = self.gm_memory.size(name)
+            stats[f"gm_conf_{name}_mean"] = confidence.detach().mean()
+            stats[f"gm_gate_{name}_mean"] = gate.detach().mean()
+            stats[f"gm_active_ratio_{name}"] = (gate.detach() > 0).float().mean()
+            stats[f"gm_topk_{name}"] = topk_used
+
+        should_update = update_memory and (not self.gm_update_train_only or self.training)
+        if should_update:
+            for idx, (name, base_repr) in enumerate(zip(names, base_reprs)):
+                self.gm_memory.update(
+                    name,
+                    base_repr,
+                    ps[:, idx].bool(),
+                    labels=labels if self.gm_use_label_bucket else None,
+                )
+            sizes = self.gm_memory.sizes()
+            for name in names:
+                stats[f"gm_size_{name}"] = sizes[name]
+
+        return outputs, stats
+
     
     def forward(
         self,
@@ -490,7 +705,8 @@ class HME(BertPreTrainedModel):
         inputs_embeds=None,
         labels=None,
         output_attentions=None,
-        output_hidden_states=None,):
+        output_hidden_states=None,
+        return_features=False,):
         
         texts = self.bert(
             input_ids,
@@ -533,6 +749,13 @@ class HME(BertPreTrainedModel):
         similar_texts = self.get_similar_embeddings(last_x_l, self.similarity_threshold)
         similar_audios = self.get_similar_embeddings(last_x_a, self.similarity_threshold)
         similar_videos = self.get_similar_embeddings(last_x_v, self.similarity_threshold)
+        (similar_texts, similar_audios, similar_videos), gm_stats = self.apply_global_memory(
+            [last_x_l, last_x_a, last_x_v],
+            [similar_texts, similar_audios, similar_videos],
+            ps,
+            labels=labels,
+            update_memory=True,
+        )
 
         modality_all = torch.stack([last_x_l, last_x_a, last_x_v], dim=1)
         
@@ -569,7 +792,7 @@ class HME(BertPreTrainedModel):
 
         all_embed = torch.stack((refine_ls, refine_as, refine_vs, hyper_all), dim=0)
         all_embed = self.apply_missing_prompt(all_embed, ps)
-        all_embed, router_weights = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
+        all_embed, gate_info = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
         hidden = self.transformer_encoder_all(all_embed)
         hidden = torch.cat((hidden[0], hidden[1], hidden[2], hidden[3]), dim=1)
         output = self.fusion_all(hidden)
@@ -581,8 +804,18 @@ class HME(BertPreTrainedModel):
                 "predictions": output,
                 "info_losses": info_losses,
         }
-        if router_weights is not None:
-            res["router_weights"] = router_weights
+        if return_features:
+            res["final_feature"] = hidden
+            res["pre_fusion_feature"] = all_embed.permute(1, 0, 2).reshape(all_embed.shape[1], -1)
+            res["modality_features"] = {
+                "L": last_x_l,
+                "A": last_x_a,
+                "V": last_x_v,
+            }
+        if gate_info:
+            res.update(gate_info)
+        if gm_stats:
+            res["gm_stats"] = gm_stats
         res = self.add_metric_outputs(res, hidden)
 
         
@@ -602,7 +835,8 @@ class HME(BertPreTrainedModel):
         inputs_embeds=None,
         labels=None,
         output_attentions=None,
-        output_hidden_states=None,):
+        output_hidden_states=None,
+        return_features=False,):
 
         
         texts = self.bert(
@@ -645,6 +879,13 @@ class HME(BertPreTrainedModel):
         similar_texts = self.get_similar_embeddings(last_x_l, self.similarity_threshold)
         similar_audios = self.get_similar_embeddings(last_x_a, self.similarity_threshold)
         similar_videos = self.get_similar_embeddings(last_x_v, self.similarity_threshold)
+        (similar_texts, similar_audios, similar_videos), gm_stats = self.apply_global_memory(
+            [last_x_l, last_x_a, last_x_v],
+            [similar_texts, similar_audios, similar_videos],
+            ps,
+            labels=None,
+            update_memory=False,
+        )
 
         modality_all = torch.stack([last_x_l, last_x_a, last_x_v], dim=1)# [BSZ,DIM,DIM]
         
@@ -681,7 +922,7 @@ class HME(BertPreTrainedModel):
 
         all_embed = torch.stack((refine_ls, refine_as, refine_vs, hyper_all), dim=0)
         all_embed = self.apply_missing_prompt(all_embed, ps)
-        all_embed, router_weights = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
+        all_embed, gate_info = self.apply_reliability_gate(all_embed, ps, std_l_p, std_a_p, std_v_p)
         hidden = self.transformer_encoder_all(all_embed)
         hidden = torch.cat((hidden[0], hidden[1], hidden[2], hidden[3]), dim=1)
         output = self.fusion_all(hidden)
@@ -693,8 +934,18 @@ class HME(BertPreTrainedModel):
                 "predictions": output,
                 "info_losses": info_losses,
         }
-        if router_weights is not None:
-            res["router_weights"] = router_weights
+        if return_features:
+            res["final_feature"] = hidden
+            res["pre_fusion_feature"] = all_embed.permute(1, 0, 2).reshape(all_embed.shape[1], -1)
+            res["modality_features"] = {
+                "L": last_x_l,
+                "A": last_x_a,
+                "V": last_x_v,
+            }
+        if gate_info:
+            res.update(gate_info)
+        if gm_stats:
+            res["gm_stats"] = gm_stats
         res = self.add_metric_outputs(res, hidden)
 
         return res
